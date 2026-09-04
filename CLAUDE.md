@@ -15,6 +15,7 @@ node fader-monitor.mjs   # 12 秒間 MIDI 入力を記録し、status/data1 ご�
 node light-test.mjs      # ポート×チャンネルの組み合わせを 2.5 秒ずつ試して点灯条件を切り分ける
 node scroll-text.mjs      # 既定文字列 "UILab" をスクロール
 node scroll-text.mjs Lab # 任意文字列（FONT に定義済みの文字のみ）
+node ripple.mjs          # パッドをタップすると波紋が広がり、壁で跳ね返る
 ```
 
 `package.json` は `"type": "commonjs"` だが、全スクリプトが `.mjs` 拡張子なので ESM として動く。新規スクリプトも `.mjs` にすること。
