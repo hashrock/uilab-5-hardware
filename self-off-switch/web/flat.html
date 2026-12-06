@@ -1,0 +1,225 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>Toggle</title>
+<style>
+  :root { color-scheme: dark; }
+  body {
+    margin: 0; height: 100vh; display: grid; place-items: center;
+    background: radial-gradient(circle at 50% 30%, #2a2a2a, #0d0d0d 70%);
+    color: #888; font: 14px system-ui, sans-serif;
+  }
+  main { display: grid; justify-items: center; gap: 28px; }
+
+  /* 取り付けプレート。ヘアライン仕上げの金属板 */
+  .toggle {
+    position: relative; width: 200px; height: 320px; padding: 0; border: 0;
+    border-radius: 14px; cursor: pointer;
+    background:
+      repeating-linear-gradient(90deg, rgba(255,255,255,.035) 0 1px, transparent 1px 3px),
+      linear-gradient(160deg, #c9ccd0, #8d9196 45%, #b4b8bc 70%, #7d8186);
+    box-shadow:
+      inset 0 1px 0 rgba(255,255,255,.6), inset 0 -2px 3px rgba(0,0,0,.35),
+      0 18px 40px rgba(0,0,0,.6), 0 2px 4px rgba(0,0,0,.5);
+  }
+  .toggle:disabled { cursor: default; filter: saturate(.3) brightness(.55); }
+  .toggle:focus-visible { outline: 2px solid #6af; outline-offset: 6px; }
+
+  .screw {
+    position: absolute; left: 50%; width: 18px; height: 18px; margin-left: -9px;
+    border-radius: 50%;
+    background: radial-gradient(circle at 35% 30%, #eee, #888 60%, #555);
+    box-shadow: inset 0 0 0 1px rgba(0,0,0,.35), 0 1px 1px rgba(255,255,255,.5);
+  }
+  .screw::after {
+    content: ""; position: absolute; inset: 8px 2px; background: #444;
+    border-radius: 1px; transform: rotate(var(--r, 30deg));
+  }
+  .screw.top { top: 14px; }
+  .screw.bottom { bottom: 14px; --r: -50deg; }
+
+  /* 刻印。点灯ではなく彫り込みに見せるため明暗 2 色の影を重ねる */
+  .label {
+    position: absolute; left: 0; right: 0; text-align: center;
+    font: 700 20px/1 "Helvetica Neue", Arial, sans-serif; letter-spacing: .12em;
+    color: #55595e; text-shadow: 0 1px 0 rgba(255,255,255,.55), 0 -1px 0 rgba(0,0,0,.35);
+  }
+  .label.on { top: 44px; display: flex; justify-content: center; align-items: center; gap: 10px; }
+
+  /* パイロットランプ。消灯時も暗い赤のレンズが見えるようにし、点灯時は周囲に光を滲ませる */
+  .led {
+    width: 14px; height: 14px; border-radius: 50%;
+    background: radial-gradient(circle at 35% 30%, #a55 0 8%, #5a1414 30%, #2a0606 75%);
+    box-shadow: 0 0 0 2px #6d7176, 0 0 0 3px rgba(255,255,255,.35), inset 0 -1px 2px rgba(0,0,0,.6);
+    transition: background .1s, box-shadow .1s;
+  }
+  .toggle[aria-checked="true"] .led {
+    background: radial-gradient(circle at 35% 30%, #fff 0 10%, #ff5a4a 35%, #d0140a 80%);
+    box-shadow: 0 0 0 2px #6d7176, 0 0 0 3px rgba(255,255,255,.35),
+      0 0 10px 3px rgba(255,60,40,.75), 0 0 26px 8px rgba(255,40,20,.3);
+  }
+  .label.off { bottom: 44px; }
+
+  .nut, .bushing, .lever-wrap, .shadow {
+    position: absolute; left: 50%; top: 50%; translate: -50% -50%;
+  }
+  .nut {
+    width: 96px; height: 96px;
+    clip-path: polygon(25% 3%, 75% 3%, 100% 50%, 75% 97%, 25% 97%, 0 50%);
+    background: conic-gradient(from 30deg, #e6e8ea, #9a9ea3, #d0d3d6, #7c8085, #c4c7ca, #8a8e93, #e6e8ea);
+    filter: drop-shadow(0 3px 3px rgba(0,0,0,.5));
+  }
+  .bushing {
+    width: 56px; height: 56px; border-radius: 50%;
+    background: radial-gradient(circle at 40% 35%, #f4f4f4, #9da1a6 45%, #4b4e52 75%, #2a2c2e);
+    box-shadow: 0 0 0 2px rgba(0,0,0,.25), inset 0 -3px 6px rgba(0,0,0,.5);
+  }
+  .bushing::after {
+    content: ""; position: absolute; inset: 15px; border-radius: 50%;
+    background: radial-gradient(circle, #111 40%, #2b2d2f);
+    box-shadow: inset 0 2px 3px rgba(0,0,0,.9);
+  }
+
+  /* レバーはプレート面から手前に立ち、上（ON）か下（OFF）へ傾く。
+     -90deg がプレートに垂直で、そこから ±28deg 倒した位置が ON / OFF */
+  .lever-wrap {
+    width: 0; height: 0; perspective: 600px;
+  }
+  .lever {
+    --tilt: -62deg;
+    position: absolute; left: -14px; bottom: 0; width: 28px; height: 122px;
+    transform-origin: 50% 100%; transform-style: preserve-3d;
+    transform: rotateX(var(--tilt));
+    transition: transform .14s cubic-bezier(.5, -0.4, .4, 1.5);
+  }
+  .toggle[aria-checked="false"] .lever { --tilt: -118deg; }
+  .shaft {
+    position: absolute; inset: 22px 7px 0;
+    clip-path: polygon(22% 100%, 78% 100%, 100% 0, 0 0);
+    background: linear-gradient(90deg, #6e7277, #f6f7f8 35%, #b9bcc0 55%, #5d6165);
+  }
+  .tip {
+    position: absolute; top: 0; left: 0; width: 28px; height: 34px; border-radius: 50%;
+    background: radial-gradient(circle at 38% 35%, #fff, #c3c6ca 40%, #6b6f74 80%);
+  }
+  /* 指で押されているが実機がまだ倒れていない間、目標の向きへ小刻みに揺らす */
+  .toggle.pending .lever { animation: strain .18s ease-in-out infinite alternate; }
+  @keyframes strain { to { transform: rotateX(calc(var(--tilt) + var(--push))); } }
+  .toggle[aria-checked="true"] { --push: -10deg; }
+  .toggle[aria-checked="false"] { --push: 10deg; }
+
+  /* レバーの影。光源を上に置き、レバーの向きに合わせて落ちる位置を変える */
+  .shadow {
+    width: 26px; height: 70px; border-radius: 50%;
+    background: rgba(0,0,0,.45); filter: blur(7px);
+    transition: translate .14s, height .14s;
+  }
+  .toggle[aria-checked="true"] .shadow { translate: -50% 4px; height: 50px; }
+  .toggle[aria-checked="false"] .shadow { translate: -50% 22px; height: 80px; }
+
+  #connect {
+    background: none; border: 1px solid #555; color: #aaa; border-radius: 6px;
+    padding: 6px 14px; font: inherit; cursor: pointer;
+  }
+  #connect[hidden] { display: none; }
+</style>
+</head>
+<body>
+<main>
+  <button class="toggle" role="switch" aria-checked="false" aria-label="スイッチ" disabled>
+    <span class="screw top"></span>
+    <span class="label on">ON<span class="led"></span></span>
+    <span class="nut"></span>
+    <span class="shadow"></span>
+    <span class="bushing"></span>
+    <span class="lever-wrap"><span class="lever"><span class="shaft"></span><span class="tip"></span></span></span>
+    <span class="label off">OFF</span>
+    <span class="screw bottom"></span>
+  </button>
+  <button id="connect">接続</button>
+  <div id="status"></div>
+</main>
+<script type="module">
+const toggle = document.querySelector('.toggle')
+const connectBtn = document.querySelector('#connect')
+const status = document.querySelector('#status')
+
+// CH340 の VID。ポート選択ダイアログに ESP32 だけが出るよう絞る
+const FILTERS = [{ usbVendorId: 0x1a86 }]
+
+let writer = null
+let isOn = false
+
+const render = () => {
+  toggle.setAttribute('aria-checked', String(isOn))
+  toggle.disabled = !writer
+  connectBtn.hidden = !!writer
+}
+
+// 真の状態は物理スイッチ側。画面は ESP32 から "state:" を受けて初めて切り替える
+const onLine = line => {
+  const m = line.match(/^state: (on|off)$/)
+  if (m) {
+    isOn = m[1] === 'on'
+    toggle.classList.remove('pending')
+    render()
+  } else if (line.startsWith('error')) {
+    toggle.classList.remove('pending')
+    status.textContent = line
+  }
+}
+
+const send = text => writer?.write(new TextEncoder().encode(text + '\n'))
+
+const open = async port => {
+  await port.open({ baudRate: 115200 })
+  writer = port.writable.getWriter()
+  status.textContent = ''
+  render()
+  // ポートを開くと ESP32 がリセットされ起動時に状態を報告するが、念のため問い合わせる
+  setTimeout(() => send('state'), 1500)
+
+  const reader = port.readable.pipeThrough(new TextDecoderStream()).getReader()
+  let buf = ''
+  try {
+    for (;;) {
+      const { value, done } = await reader.read()
+      if (done) break
+      buf += value
+      const lines = buf.split('\n')
+      buf = lines.pop()
+      lines.map(l => l.trim()).filter(Boolean).forEach(onLine)
+    }
+  } catch (e) {
+    status.textContent = '切断されました'
+  }
+  writer = null
+  render()
+}
+
+toggle.addEventListener('click', () => {
+  toggle.classList.add('pending')
+  send(isOn ? 'off' : 'on')
+})
+
+connectBtn.addEventListener('click', async () => {
+  try {
+    open(await navigator.serial.requestPort({ filters: FILTERS }))
+  } catch (e) {
+    status.textContent = e.message
+  }
+})
+
+if (!('serial' in navigator)) {
+  status.textContent = 'Web Serial 対応ブラウザ（Chrome / Edge）で開いてください'
+  connectBtn.hidden = true
+} else {
+  // 一度許可したポートは選択ダイアログなしで再接続できる
+  navigator.serial.getPorts().then(([port]) => port && open(port))
+  navigator.serial.addEventListener('connect', e => !writer && open(e.target))
+}
+render()
+</script>
+</body>
+</html>
