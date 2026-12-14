@@ -18,6 +18,8 @@ node scroll-text.mjs Lab # 任意文字列（FONT に定義済みの文字のみ
 node ripple.mjs          # パッドをタップすると波紋が広がり、壁で跳ね返る
 ```
 
+`physical-buttons/index.html` は別系統の Web 実験（three.js + AudioWorklet の物理モデル音源ボタン、Web MIDI 対応）。単一 HTML で、`python3 -m http.server` で配信して開く。DSP は `<script id="dsp">` にあり、ワークレットと画面側（音量の較正・面の揺れ）で共有している。
+
 `package.json` は `"type": "commonjs"` だが、全スクリプトが `.mjs` 拡張子なので ESM として動く。新規スクリプトも `.mjs` にすること。
 
 ## ハードウェア固有の知見（実機で確認済み・推測で書き換えないこと）

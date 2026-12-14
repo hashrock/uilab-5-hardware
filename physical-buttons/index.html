@@ -1,0 +1,1264 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Buttons</title>
+<style>
+html, body { margin: 0; height: 100%; background: #f0f0f0; overflow: hidden }
+canvas { display: block; touch-action: none; user-select: none; -webkit-user-select: none }
+</style>
+<script type="importmap">
+{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.172.0/build/three.module.js", "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.172.0/examples/jsm/" } }
+</script>
+</head>
+<body>
+<script id="dsp" type="text/plain">
+// 物理シミュレーション音源の本体。AudioWorklet と画面側（較正・見た目の振動）の両方で同じコードを使う
+// 面は単純支持の矩形板／固定縁の矩形膜／固定縁の円形膜をモードで表し、裏の空気（箱の空洞モード）と結合する
+// 指や打鍵はヘルツ接触（F = K δ^1.5）を陰的に解く。叩く位置 (u, v) は各モードの形 φ(u, v) として効く
+const RHO = 1.2, CAIR = 343
+// J_m の零点（m = 0..6, n = 1..4）。円形膜のモードの半径方向の波数
+const ZEROS = [
+  [2.4048, 5.5201, 8.6537, 11.7915], [3.8317, 7.0156, 10.1735, 13.3237], [5.1356, 8.4172, 11.6198, 14.796],
+  [6.3802, 9.761, 13.0152, 16.2235], [7.5883, 11.0647, 14.3725, 17.616], [8.7715, 12.3386, 15.7002, 18.9801],
+  [9.9361, 13.5893, 17.0038, 20.3208],
+]
+const besselJ = (m, x) => {
+  let t = 1
+  for (let k = 1; k <= m; k++) t *= x / 2 / k
+  let s = 0
+  for (let k = 0; k < 80; k++) {
+    s += t
+    t *= -(x * x / 4) / ((k + 1) * (k + m + 1))
+    if (Math.abs(t) < 1e-16 * Math.abs(s) && k > x) break
+  }
+  return s
+}
+// 再現性のある乱数（統計モードの抜き取りと放射の符号に使う）
+const rng = seed => () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296)
+
+// 波数 k のモードの角周波数。膜は ω = c k、板は ω = sqrt(D/ρh) k²
+const omegaOf = (s, k2) => s.panel === 'plate' ? Math.sqrt(s.D / s.rhoA) * k2 : Math.sqrt(s.T / s.rhoA * k2)
+const k2Of = (s, w) => s.panel === 'plate' ? w / Math.sqrt(s.D / s.rhoA) : w * w * s.rhoA / s.T
+
+function buildModes(s) {
+  const fhi = s.fhi ?? 11000, nLow = s.nLow ?? 72, nStat = s.nStat ?? 24
+  const k2hi = k2Of(s, 2 * Math.PI * fhi)
+  let low = []
+  if (s.shape === 'circ') {
+    const a = s.R
+    for (let m = 0; m < 7; m++) for (let n = 0; n < 4; n++) {
+      const al = ZEROS[m][n], kap = al / a, jd = besselJ(m + 1, al)
+      const N = (m ? Math.PI : 2 * Math.PI) * a * a * jd * jd / 2
+      const vol = m ? 0 : 2 * Math.PI * a * a * besselJ(1, al) / al
+      for (const o of m ? [0, 1] : [0]) low.push({ m, n, o, kap, k2: kap * kap, N, vol })
+    }
+    low = low.filter(md => md.k2 < k2hi).sort((a, b) => a.k2 - b.k2)
+  } else {
+    const { W, H } = s
+    for (let m = 1; m <= 80; m++) for (let n = 1; n <= 80; n++) {
+      const k2 = (m * Math.PI / W) ** 2 + (n * Math.PI / H) ** 2
+      if (k2 < k2hi) low.push({ m, n, k2, N: W * H / 4, vol: (m & 1) && (n & 1) ? 4 * W * H / (Math.PI ** 2 * m * n) : 0 })
+    }
+    low.sort((a, b) => a.k2 - b.k2)
+  }
+  const modes = low.slice(0, nLow)
+  // nLow より上の帯域は数が多すぎるので、本物のモードから無作為に抜き取り、放射だけ数の比で補う
+  if (s.shape !== 'circ' && low.length > nLow && nStat > 0) {
+    const { W, H } = s, k2lo = low[nLow - 1].k2, r = rng(s.seed ?? 7)
+    const count = Math.PI / 4 * (k2hi - k2lo) * W * H / Math.PI ** 2
+    const n = Math.min(nStat, Math.floor(count)), g = Math.sqrt(count / n)
+    const mMax = Math.sqrt(k2hi) * W / Math.PI, nMax = Math.sqrt(k2hi) * H / Math.PI
+    for (let got = 0, tries = 0; got < n && tries < 100000; tries++) {
+      const m = 1 + Math.floor(r() * mMax), nn = 1 + Math.floor(r() * nMax)
+      const k2 = (m * Math.PI / W) ** 2 + (nn * Math.PI / H) ** 2
+      if (k2 <= k2lo || k2 >= k2hi) continue
+      modes.push({ m, n: nn, k2, N: W * H / 4, vol: (m & 1) && (nn & 1) ? 4 * W * H / (Math.PI ** 2 * m * nn) : 0, stat: g })
+      got++
+    }
+  }
+  const r = rng(11)
+  for (const md of modes) {
+    md.w = omegaOf(s, md.k2)
+    md.f = md.w / (2 * Math.PI)
+    md.sig = (s.s0 ?? 3) + (s.eta ?? 0) * Math.PI * md.f + (s.s2 ?? 0) * (md.f / 1000) ** 2
+    md.rad = radiation(s, md, r) * (md.stat ?? 1)
+  }
+  return modes
+}
+
+// 正面のマイクへの寄与（体積加速度に掛ける面積）。面の波が空気より遅い（亜音速の）モードは、隣り合う山と谷が打ち消し合い、
+// 打ち消し残りだけが鳴る：奇数の向きは端の半波 1 つ分の体積（単極）、偶数の向きは双極で k_air L 倍だけ弱い。
+// 板は高い周波数で面の波が空気より速くなり（コインシデンス）、どのモードも面積なりに放射する
+function radiation(s, md, r) {
+  const ka = md.w / CAIR, km = Math.sqrt(md.k2), sup = Math.min(1, (ka / km) ** 4)
+  const full = Math.sqrt(md.N) * 0.5 * (r() < 0.5 ? -1 : 1)
+  let sub
+  if (s.shape === 'circ') sub = md.m ? full * 0.4 * Math.min(1, ka * s.R) ** md.m : md.vol
+  else {
+    const dim = (m, L) => 2 * L / (m * Math.PI) * (m & 1 ? 1 : Math.min(1, ka * L / Math.PI))
+    sub = dim(md.m, s.W) * dim(md.n, s.H) * ((md.m & 1) && (md.n & 1) ? 1 : r() < 0.5 ? -1 : 1)
+  }
+  return sub + (full - sub) * sup
+}
+
+function modeShape(s, md, u, v) {
+  if (s.shape === 'circ') {
+    const x = (u - 0.5) * 2, y = (v - 0.5) * 2, rr = Math.hypot(x, y)
+    if (rr >= 1) return 0
+    const th = Math.atan2(y, x)
+    return besselJ(md.m, md.kap * rr * s.R) * (md.m ? (md.o ? Math.sin(md.m * th) : Math.cos(md.m * th)) : 1)
+  }
+  return Math.sin(md.m * Math.PI * u) * Math.sin(md.n * Math.PI * v)
+}
+
+// 箱の空洞。剛な壁の直方体の空洞モード cos(lπx/W) cos(kπy/H) cos(nπz/D) と、面のモードとの重なり積分
+const overlapX = (m, l, L) => m === l || !((m + l) & 1) ? 0 : L / Math.PI * 2 * m / (m * m - l * l)
+function buildCavity(s, modes) {
+  if (!s.depth) return []
+  if (s.shape === 'circ') {
+    const V = Math.PI * s.R * s.R * s.depth
+    return [{ w: 0, f: 0, N: V, sig: 0, C: modes.map(md => md.vol) }]
+  }
+  const { W, H, depth } = s, V = W * H * depth, out = []
+  for (let l = 0; l < 12; l++) for (let k = 0; k < 12; k++) for (let z = 0; z < 12; z++) {
+    const f = CAIR / 2 * Math.hypot(l / W, k / H, z / depth)
+    if (f > (s.cavFmax ?? 3000)) continue
+    out.push({ l, k, z, f, w: 2 * Math.PI * f, N: V * (l ? 0.5 : 1) * (k ? 0.5 : 1) * (z ? 0.5 : 1) })
+  }
+  out.sort((a, b) => a.f - b.f)
+  const cav = out.slice(0, s.nCav ?? 16)
+  for (const c of cav) {
+    c.sig = (s.cavS0 ?? 6) + (s.cavEta ?? 0.01) * Math.PI * c.f
+    c.C = modes.map(md => md.stat ? 0 : overlapX(md.m, c.l, W) * overlapX(md.n, c.k, H) * (c.z & 1 ? -1 : 1))
+  }
+  return cav
+}
+
+class Body {
+  constructor(s, sr) {
+    this.s = s
+    const dt = this.dt = 1 / sr
+    const modes = this.modes = buildModes(s), n = this.n = modes.length
+    const F64 = k => new Float64Array(k)
+    this.q = F64(n); this.v = F64(n); this.f = F64(n); this.a = F64(n)
+    // 陽解法（シンプレクティック・オイラー）でも狙いの周波数で鳴るよう、離散化のずれを先に補正しておく
+    // 張力の上ずり（最大 1.5 倍）を足しても安定限界 ω dt < 2 に収まるよう、高すぎるモードは捨てる
+    this.w2 = Float64Array.from(modes, md => Math.min((2 / dt * Math.sin(Math.min(md.w * dt, 3) / 2)) ** 2, 2.6 / (dt * dt)))
+    this.sg = Float64Array.from(modes, md => 2 * md.sig)
+    this.im = Float64Array.from(modes, md => 1 / (s.rhoA * md.N))
+    this.rad = Float64Array.from(modes, md => md.rad)
+    // 膜の張力変調：大きく振れると平均張力が上がり音程が一瞬上ずる（タムのピッチの落ち込み）
+    const A = s.shape === 'circ' ? Math.PI * s.R * s.R : s.W * s.H
+    this.tmc = s.panel === 'membrane' && s.Ecoef ? s.Ecoef / (s.T * A) / 2 : 0
+    this.kN = Float64Array.from(modes, md => md.stat ? 0 : md.k2 * md.N)
+    const cav = this.cav = buildCavity(s, modes), J = cav.length
+    this.u = F64(J); this.uv = F64(J); this.P = F64(J); this.cs = F64(J)
+    this.cw2 = Float64Array.from(cav, c => c.w * c.w)
+    this.csg = Float64Array.from(cav, c => 2 * c.sig)
+    this.cK = Float64Array.from(cav, c => RHO * CAIR * CAIR / c.N)
+    const ci = [], cj = [], cc = []
+    cav.forEach((c, j) => c.C.forEach((x, i) => { if (Math.abs(x) > 1e-12) { ci.push(i); cj.push(j); cc.push(x) } }))
+    this.ci = Int32Array.from(ci); this.cj = Int32Array.from(cj); this.cc = Float64Array.from(cc)
+    this.mallets = []; this.pulses = []; this.domes = []
+    this.wires = null; this.wiresOn = false
+    if (s.wires) this.setWires(true)
+    this.gain = 1; this.quiet = 1e9; this.pan = s.pan ?? 0
+    // 直流を切る 1 次の高域通過
+    this.hp = { x: 0, y: 0, k: Math.exp(-2 * Math.PI * 25 * dt) }
+    // ボタンごとのリミッター：金づちで金物を叩くと普段の数十倍になるので、山を一瞬で抑えて 0.3 秒かけて戻す
+    this.lim = { env: 0, rel: Math.exp(-dt / 0.3), th: 0.6 }
+  }
+  phiAt(u, v) { return Float64Array.from(this.modes, md => modeShape(this.s, md, u, v)) }
+  wake() { this.quiet = 0 }
+  // 指先（または打鍵の部品）が速度 speed [m/s] で (u, v) にぶつかる
+  hit(u, v, speed, M, K) {
+    const phi = this.phiAt(u, v)
+    let w0 = 0
+    for (let i = 0; i < this.n; i++) w0 += this.q[i] * phi[i]
+    if (this.mallets.length > 3) this.mallets.shift()
+    let S = 0
+    for (let i = 0; i < this.n; i++) S += phi[i] * phi[i] * this.im[i]
+    this.mallets.push({ phi, z: w0, vz: -speed, M, K, S, t: 0 })
+    this.wake()
+  }
+  // 決まった形の力の山（ドームの反転など）。F0 > 0 で外向き
+  pulse(u, v, F0, T) { this.pulses.push({ phi: this.phiAt(u, v), F0, T, t: 0 }); this.wake() }
+  // こすれ：表面の細かな凹凸に引っかかるたびの小さな力積を、(u, v) に rate [回/秒] でばらまく。J は力積の大きさ [N·s]
+  scrapeAt(u, v, J, rate) {
+    if (!(J > 0)) { if (this.scrape) this.scrape.J = 0; return }
+    if (!this.scrape || Math.abs(this.scrape.u - u) > 0.01) this.scrape = { u, phi: this.phiAt(u, v), J, rate }
+    else Object.assign(this.scrape, { J, rate })
+    this.wake()
+  }
+  // 面とは別に鳴る小さな金属部品（スイッチのドーム）
+  dome(f, decay, amp) {
+    const w = 2 * Math.PI * f
+    this.domes.push({ w2: (2 / this.dt * Math.sin(w * this.dt / 2)) ** 2, sg: 2 * decay, q: 0, v: amp })
+    if (this.domes.length > 16) this.domes.shift()
+    this.wake()
+  }
+  // スナッピー：面の裏に押し当てた響き線。面が離れると落ちてまたぶつかる
+  setWires(on) {
+    this.wiresOn = on
+    if (!on) { this.wires = null; return }
+    const w = this.s.wireSpec ?? {}, n = w.n ?? 12, r = rng(3)
+    this.wires = Array.from({ length: n }, (_, i) => {
+      const u = 0.12 + 0.76 * (i + 0.5) / n, v = 0.5 + (r() - 0.5) * 0.5
+      const s0 = (w.pre ?? 2.5e-4) * (0.7 + 0.6 * r())
+      return { phi: this.phiAt(u, v), s: 0, sv: 0, s0, m: (w.m ?? 3e-4) * (0.8 + 0.4 * r()), k: (w.k ?? 40) * (0.8 + 0.4 * r()) }
+    })
+    this.wireK = w.Kc ?? 3e6
+    this.wake()
+  }
+  // 1 ブロック分を out（L, R）に足す
+  process(L, outL, outR) {
+    if (this.quiet > 40 && !this.mallets.length && !this.pulses.length && !this.scrape?.J) return
+    const { n, q, v, f, a, w2, sg, im, rad, kN, dt, tmc, u, uv, P, cs, cw2, csg, cK, ci, cj, cc } = this
+    const J = u.length, nc = cc.length, dt2 = dt * dt
+    const outScale = RHO / (2 * Math.PI * 0.5) * this.gain
+    const gl = Math.sqrt(0.5 * (1 - this.pan)), gr = Math.sqrt(0.5 * (1 + this.pan))
+    const hp = this.hp
+    let peak = 0
+    for (let t = 0; t < L; t++) {
+      f.fill(0)
+      // 空洞：P_j = u_j - K_j Σ C_ij q_i（面の変位だけで陽に決まる形に書き換えてある）
+      if (J) {
+        cs.fill(0)
+        for (let e = 0; e < nc; e++) cs[cj[e]] += cc[e] * q[ci[e]]
+        for (let j = 0; j < J; j++) P[j] = u[j] - cK[j] * cs[j]
+        for (let e = 0; e < nc; e++) f[ci[e]] += cc[e] * P[cj[e]]
+      }
+      const sc = this.scrape
+      if (sc && sc.J > 0 && Math.random() < sc.rate * dt) {
+        const F = sc.J * (0.3 + 0.7 * Math.random()) * (Math.random() < 0.5 ? -1 : 1) / dt
+        for (let i = 0; i < n; i++) f[i] += F * sc.phi[i]
+      }
+      for (let k = this.pulses.length - 1; k >= 0; k--) {
+        const p = this.pulses[k]
+        const F = p.F0 * Math.sin(Math.PI * p.t / p.T)
+        for (let i = 0; i < n; i++) f[i] += F * p.phi[i]
+        p.t += dt
+        if (p.t >= p.T) this.pulses.splice(k, 1)
+      }
+      const W = this.wires
+      if (W) {
+        const Kc = this.wireK
+        for (const w of W) {
+          let h = 0
+          for (let i = 0; i < n; i++) h += q[i] * w.phi[i]
+          const d = w.s - h
+          const F = d > 0 ? Kc * d * Math.sqrt(d) : 0
+          if (F) for (let i = 0; i < n; i++) f[i] += F * w.phi[i]
+          w.sv += dt * (-w.k * (w.s - w.s0) - 0.02 * w.sv - F) / w.m
+          w.s += dt * w.sv
+        }
+      }
+      let tmf = 1
+      if (tmc) {
+        let e = 0
+        for (let i = 0; i < n; i++) e += kN[i] * q[i] * q[i]
+        // 小さな膜を強く叩くと張力が何倍にもなり陽解法の安定限界を越えるので、上ずりは 1.5 倍で頭打ちにする
+        tmf = 1 + Math.min(0.5, tmc * e)
+      }
+      for (let i = 0; i < n; i++) a[i] = f[i] * im[i] - w2[i] * tmf * q[i] - sg[i] * v[i]
+      // 接触は陰的に解く：力 F をかけた後の食い込みで F = K δ^1.5 が成り立つ F を求める
+      for (let k = this.mallets.length - 1; k >= 0; k--) {
+        const c = this.mallets[k], phi = c.phi
+        let wp = 0
+        for (let i = 0; i < n; i++) wp += (q[i] + dt * (v[i] + dt * a[i])) * phi[i]
+        const dp = wp - (c.z + dt * c.vz), S = dt2 * (c.S + 1 / c.M)
+        let F = 0
+        if (dp > 0) {
+          let lo = 0, hi = dp / S
+          for (let it = 0; it < 40; it++) {
+            const mid = 0.5 * (lo + hi), e = dp - S * mid
+            if (mid - c.K * e * Math.sqrt(e) > 0) hi = mid; else lo = mid
+          }
+          F = 0.5 * (lo + hi)
+          for (let i = 0; i < n; i++) a[i] -= F * phi[i] * im[i]
+        }
+        c.vz += dt * F / c.M
+        c.z += dt * c.vz
+        c.t += dt
+        if ((dp < 0 && c.vz > 0 && c.t > 0.002) || c.t > 0.08) this.mallets.splice(k, 1)
+      }
+      let acc = 0
+      for (let i = 0; i < n; i++) {
+        const ai = a[i]
+        v[i] += dt * ai
+        q[i] += dt * v[i]
+        acc += rad[i] * ai
+      }
+      for (let j = 0; j < J; j++) {
+        uv[j] += dt * (-cw2[j] * P[j] - csg[j] * uv[j])
+        u[j] += dt * uv[j]
+      }
+      let y = acc * outScale
+      for (const d of this.domes) {
+        const ad = -d.w2 * d.q - d.sg * d.v
+        d.v += dt * ad
+        d.q += dt * d.v
+        y += ad * 1e-4 * this.gain
+      }
+      let o = y - hp.x + hp.k * hp.y
+      hp.x = y; hp.y = o
+      const lim = this.lim, ao = Math.abs(o)
+      lim.env = ao > lim.env ? ao : lim.env * lim.rel
+      if (lim.env > lim.th) o *= lim.th / lim.env
+      outL[t] += o * gl
+      outR[t] += o * gr
+      const ab = Math.abs(o)
+      if (ab > peak) peak = ab
+    }
+    if (this.domes.length && this.domes[0].v ** 2 < 1e-6) this.domes = this.domes.filter(d => d.v ** 2 + d.w2 * d.q ** 2 > 1e-4)
+    if (peak < 2e-6) this.quiet++; else this.quiet = 0
+    if (this.quiet === 40) { q.fill(0); v.fill(0); u.fill(0); uv.fill(0); this.domes = []; if (this.wires) for (const w of this.wires) { w.s = 0; w.sv = 0 } }
+    if (!Number.isFinite(peak)) { q.fill(0); v.fill(0); u.fill(0); uv.fill(0); this.mallets = []; this.quiet = 41 }
+  }
+}
+</script>
+<script id="worklet" type="text/plain">
+class ButtonsProcessor extends AudioWorkletProcessor {
+  constructor() {
+    super()
+    this.bodies = []
+    this.port.onmessage = e => {
+      const m = e.data
+      if (m.t === 'init') {
+        this.bodies = m.specs.map((s, i) => { const b = new Body(s, sampleRate); b.gain = m.gains[i]; return b })
+        return
+      }
+      const b = this.bodies[m.id]
+      if (!b) return
+      if (m.t === 'hit') b.hit(m.u, m.v, m.speed, m.M, m.K)
+      else if (m.t === 'pulse') b.pulse(m.u, m.v, m.F0, m.T)
+      else if (m.t === 'dome') b.dome(m.f, m.decay, m.amp)
+      else if (m.t === 'wires') b.setWires(m.on)
+      else if (m.t === 'scrape') b.scrapeAt(m.u, m.v, m.J, m.rate)
+    }
+  }
+  process(_, outputs) {
+    const o = outputs[0], n = o[0].length
+    if (!this.L || this.L.length !== n) { this.L = new Float64Array(n); this.R = new Float64Array(n) }
+    const L = this.L, R = this.R
+    L.fill(0); R.fill(0)
+    for (const b of this.bodies) b.process(n, L, R)
+    // 同時に叩いても割れないよう、最後に柔らかく頭を丸める
+    for (let i = 0; i < n; i++) { o[0][i] = Math.tanh(L[i]); if (o[1]) o[1][i] = Math.tanh(R[i]) }
+    return true
+  }
+}
+registerProcessor('buttons', ButtonsProcessor)
+</script>
+<script type="module">
+import * as THREE from 'three'
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js'
+
+const DSP = document.getElementById('dsp').textContent
+const { Body, buildModes, modeShape } = new Function(DSP + '\nreturn { Body, buildModes, modeShape }')()
+
+// 画面の 1 単位 = 実物の 4 mm。75x23 のボタンは 30cm x 9cm の箱になる
+const PX = 0.004
+const NAIL = { M: 0.012, K: 1e7 }    // 爪の先で叩く（音量の較正はこれで揃える）
+// 叩く道具（マウスポインターの材質）。M: 当たる部分の実効質量 [kg]、K: 接触の硬さ（ヘルツ）、speed: 振り下ろす速さの倍率。
+// 硬いほど接触が短く高い音まで鳴り、柔らかいほど低い音だけが鳴る
+const TOOLS = [
+  { name: '矢印', M: 0.012, K: 1e7, speed: 1, cursor: 'default' },
+  { name: 'スティック', M: 0.05, K: 1e8, speed: 2.2 },
+  { name: '金づち', M: 0.35, K: 5e9, speed: 0.7 },
+]
+let tool = TOOLS[0]
+const CAP = { M: 0.02, K: 3e7 }      // キートップが底を打つ（樹脂どうし）
+
+const MAT = {
+  danboru: { panel: 'plate', D: 1.2, rhoA: 0.55, s0: 3, eta: 0.028, cavS0: 3, cavEta: 0.006, level: 1.9, side: { color: 0xb88a58, roughness: 0.95 } },
+  kashi: { panel: 'plate', D: 0.09, rhoA: 0.3, s0: 8, eta: 0.05, cavS0: 10, cavEta: 0.02, side: { color: 0xefe6d2, roughness: 0.7 } },
+  abs: { panel: 'plate', D: 1.75, rhoA: 2.1, s0: 4, eta: 0.02, side: { color: 0x2e3033, roughness: 0.45 } },
+  tin: { panel: 'plate', D: 0.49, rhoA: 2.36, s0: 2, eta: 0.0015, side: { color: 0xc9cdd1, metalness: 1, roughness: 0.28 } },
+  glass: { panel: 'plate', D: 166, rhoA: 7.5, s0: 1.5, eta: 0.0008, side: { color: 0xd8f0ee, roughness: 0.05, transmission: 0.9, thickness: 2, transparent: true, opacity: 0.6 } },
+  wood: { panel: 'plate', D: 22, rhoA: 1.8, s0: 4, eta: 0.012, side: { color: 0xa36b3d, roughness: 0.75 } },
+  steel: { panel: 'plate', D: 146, rhoA: 15.7, s0: 1, eta: 0.0005, side: { color: 0x6b7176, metalness: 1, roughness: 0.42 } },
+  head: { panel: 'membrane', T: 330, rhoA: 0.26, s0: 5, s2: 6, Ecoef: 5.4e5, side: { color: 0x8c1d22, roughness: 0.25, clearcoat: 1 } },
+  pad: { panel: 'membrane', T: 231, rhoA: 0.26, s0: 4, s2: 5, Ecoef: 5.4e5, side: { color: 0x1e1f22, roughness: 0.3, clearcoat: 1 } },
+}
+// Disabled は中に詰め物をして、鈍く短くしか鳴らないようにする
+const dull = m => ({ ...m, s0: m.s0 * 4 + 70, eta: (m.eta ?? 0) * 3 + 0.03, s2: (m.s2 ?? 0) * 5, cavS0: 120 })
+
+const B = (label, cap, mat, o = {}) => ({ kind: 'box', label, cap, mat, w: 75, h: 23, depth: 0.2, ...o })
+const ROWS = [
+  [
+    B('OK', '段ボール', 'danboru', { depth: 0.36 }),
+    B('キャンセル', '段ボール', 'danboru', { w: 88, depth: 0.42 }),
+    B('参照...', '菓子箱', 'kashi', { depth: 0.06 }),
+    B('今すぐ再起動', '大きな段ボール', 'danboru', { w: 150, h: 30, depth: 0.75 }),
+    B('適用', '詰め物入り', 'danboru', { disabled: true }),
+  ],
+  [
+    B('OK', 'タクトスイッチ', 'abs', { kind: 'switch', depth: 0.08 }),
+    B('送信', '段ボール＋スイッチ', 'danboru', { kind: 'switch', depth: 0.36 }),
+    B('削除', 'ラバードーム', 'abs', { kind: 'rubber', depth: 0.08 }),
+    B('固定', 'オルタネイト', 'abs', { kind: 'toggle', depth: 0.08 }),
+    B('有効にする', 'チェック', 'abs', { kind: 'check', depth: 0.03 }),
+    B('オプション', '円形膜', 'head', { kind: 'radio', r: 8, depth: 0.05, T: 500, level: 0.75 }),
+  ],
+  [
+    B('OK', 'ブリキ', 'tin'),
+    B('OK', 'ガラス', 'glass'),
+    B('OK', '木箱', 'wood', { w: 100, h: 30, depth: 0.3 }),
+    B('OK', '鉄板', 'steel', { depth: 0.3 }),
+    B('OK', 'じゃらじゃら', 'tin', { kind: 'rattle', w: 90, h: 36, depth: 0.12 }),
+    B('開ける', '', 'abs', { kind: 'check', depth: 0.03, opens: true }),
+  ],
+]
+// 張力の同じ膜を、大きさだけ変えて五音音階に合わせる（基本音は大きさに反比例）
+const PENTA = [1, 9 / 8, 5 / 4, 3 / 2, 5 / 3, 2, 9 / 4, 5 / 2]
+const PADS = PENTA.map((r, i) => B('OK', '', 'pad', { kind: 'drum', h: 30 / r, w: 90 / r, depth: 0, shell: 15 / r, pad: i }))
+ROWS.push(PADS)
+// 画面の設定もボタンと同じ物理のフェーダー。溝の板は叩けば鳴り、つまみを動かすと板がこすれて鳴る
+const FADER = (label, param, min, max, value) => B(label, '', 'abs', { kind: 'fader', w: 170, h: 14, depth: 0.03, param, min, max, value })
+ROWS.push([FADER('奥行き', 'depth', 0.2, 3, 1), FADER('音量', 'volume', 0, 1, 1)])
+
+// ---------- 物理の仕様 ----------
+const all = []
+const fixedSize = d => d.kind === 'check' || d.kind === 'radio' || d.kind === 'fader'
+ROWS.forEach(row => {
+  const size = d => d.kind === 'check' ? [13, 13] : d.kind === 'radio' ? [d.r * 2, d.r * 2] : [d.w, d.h]
+  const labelW = d => fixedSize(d) ? 6 + d.label.length * 12 : 0
+  const gap = row[0].kind === 'fader' ? 40 : 14, widths = row.map(d => size(d)[0] + labelW(d))
+  let x = -(widths.reduce((a, b) => a + b, 0) + gap * (row.length - 1)) / 2
+  row.forEach((d, k) => {
+    const [w, h] = size(d)
+    d.w = w; d.h = h
+    d.x = x + w / 2
+    x += widths[k] + gap
+    all.push(d)
+  })
+})
+// 段の高さに合わせて上から積む（下に素材名を書く分だけあける。演奏用の段は少し離す）
+let layoutH = 0
+function layoutRows() {
+  const hs = ROWS.map(row => Math.max(...row.map(d => d.h)))
+  const ys = [0]
+  for (let i = 1; i < ROWS.length; i++) ys.push(ys[i - 1] - hs[i - 1] / 2 - hs[i] / 2 - 27 - (i >= ROWS.length - 2 ? 16 : 0))
+  const top = ys[0] + hs[0] / 2, bottom = ys.at(-1) - hs.at(-1) / 2
+  const mid = (top + bottom) / 2
+  layoutH = top - bottom + 14
+  ROWS.forEach((row, i) => row.forEach(d => d.y = ys[i] - mid + 10))
+}
+layoutRows()
+// MIDI とキーボードでは膜のパッドを先頭に並べる
+const order = [...all.filter(d => d.pad !== undefined), ...all.filter(d => d.pad === undefined)]
+order.forEach((d, i) => d.id = i)
+order.sort((a, b) => a.id - b.id)
+
+function makeSpec(d) {
+  const m = d.disabled ? dull(MAT[d.mat]) : MAT[d.mat]
+  const { side, ...phys } = m
+  d.spec = {
+    ...phys, ...(d.T ? { T: d.T } : {}), depth: d.depth, wires: d.wires, pan: Math.max(-0.8, Math.min(0.8, d.x / 350)),
+    ...(d.kind === 'radio' ? { shape: 'circ', R: d.r * PX } : { shape: 'rect', W: d.w * PX, H: d.h * PX }),
+    seed: d.id + 5, level: d.disabled ? 0.45 : d.level ?? phys.level ?? 1,
+  }
+  d.side = side
+}
+order.forEach(makeSpec)
+
+// ---------- 音 ----------
+let ctx, node, ready, master, volume = 1
+const gains = []
+// 叩いたときのピークで各ボタンの音量を揃える（Disabled は控えめに）
+let calibToken = 0
+const calibrate = async () => {
+  const token = ++calibToken
+  for (const d of order) {
+    if (token !== calibToken) return false
+    // 円形膜は中央だと同心円のモードしか鳴らず、ふち寄りを叩くと何倍も大きくなるので、数か所の最大で揃える
+    const at = d.kind === 'radio' ? [[0.5, 0.5], [0.3, 0.6], [0.75, 0.35], [0.5, 0.8]] : [[0.5, 0.5]]
+    let pk = 0
+    for (const [u, v] of at) {
+      const b = new Body(d.spec, 48000)
+      b.lim.th = Infinity   // 素の大きさを測る
+      play(d, b, u, v, 1, true, NAIL)
+      const L = new Float64Array(128), R = new Float64Array(128)
+      for (let k = 0; k < 110; k++) {
+        L.fill(0); R.fill(0); b.process(128, L, R)
+        for (let i = 0; i < 128; i++) pk = Math.max(pk, Math.abs(L[i]) + Math.abs(R[i]))
+      }
+    }
+    gains[d.id] = d.spec.level * 0.3 / (pk || 1)
+    await new Promise(r => setTimeout(r))
+  }
+  return token === calibToken
+}
+const calibrated = calibrate()
+const startAudio = () => ready ??= (async () => {
+  ctx = new AudioContext({ latencyHint: 'interactive' })
+  const url = URL.createObjectURL(new Blob([DSP, document.getElementById('worklet').textContent], { type: 'text/javascript' }))
+  await ctx.audioWorklet.addModule(url)
+  node = new AudioWorkletNode(ctx, 'buttons', { outputChannelCount: [2] })
+  master = ctx.createGain()
+  master.gain.value = volume
+  node.connect(master).connect(ctx.destination)
+  await calibrated
+  // 奥行きを動かして較正がやり直しになっていたら、全部そろうまで待つ
+  while (order.some(d => !gains[d.id])) await new Promise(r => setTimeout(r, 50))
+  node.port.postMessage({ t: 'init', specs: order.map(d => d.spec), gains })
+})()
+const send = m => node?.port.postMessage(m)
+// 押した瞬間・底についた瞬間などの物理的な出来事。b を渡すと較正用にその場で鳴らす
+function play(d, b, u, v, speed, down, hitter = tool) {
+  const ev = m => b ? (m.t === 'hit' ? b.hit(m.u, m.v, m.speed, m.M, m.K) : m.t === 'pulse' ? b.pulse(m.u, m.v, m.F0, m.T) : b.dome(m.f, m.decay, m.amp)) : send({ id: d.id, ...m })
+  const sw = d.kind === 'switch' || d.kind === 'toggle' || d.kind === 'check'
+  if (d.disabled || !sw && d.kind !== 'rubber') {
+    if (!down) return
+    ev({ t: 'hit', u, v, speed: speed * (hitter.speed ?? 1) * (d.disabled ? 0.7 : 1), M: hitter.M, K: hitter.K })
+  } else if (d.kind === 'rubber') {
+    // ゴムのドームがつぶれて底に当たるだけ。クリックはない
+    if (down) ev({ t: 'hit', u, v, speed: 0.25 * speed, M: 0.03, K: 3e5 })
+    else ev({ t: 'pulse', u: 0.5, v: 0.5, F0: 0.6, T: 0.002 })
+  } else if (down) {
+    // 押し下げた位置で金属ドームが反転してパチッ、続いてキートップが底を打つ
+    ev({ t: 'pulse', u: 0.5, v: 0.5, F0: -6, T: 0.00018 })
+    ev({ t: 'dome', f: 3600 + d.id * 37, decay: 160, amp: 1.2 })
+    ev({ t: 'hit', u, v, speed: 0.35 * speed, ...CAP })
+  } else {
+    ev({ t: 'pulse', u: 0.5, v: 0.5, F0: 4, T: 0.00012 })
+    ev({ t: 'dome', f: 4200 + d.id * 41, decay: 220, amp: 0.7 })
+  }
+}
+
+// ---------- 画面 ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true })
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2))
+renderer.setSize(innerWidth, innerHeight)
+renderer.setClearColor(0xf0f0f0)
+document.body.appendChild(renderer.domElement)
+const scene = new THREE.Scene()
+scene.environment = new THREE.PMREMGenerator(renderer).fromScene(new RoomEnvironment(), 0.04).texture
+scene.environmentIntensity = 0.6
+// 真正面ではほぼ平行投影（画角 0.5°）にして、奥行きのある箱を平らなボタンに見せかける。
+// 回すほど画角を広げ、見かけの大きさは保ったまま遠近感を出す（ドリーズーム）
+const camera = new THREE.PerspectiveCamera(0.5, innerWidth / innerHeight, 10, 1e7)
+const controls = new OrbitControls(camera, renderer.domElement)
+controls.enableDamping = true
+controls.enableZoom = false
+controls.rotateSpeed = 0.3
+controls.mouseButtons = { LEFT: THREE.MOUSE.ROTATE, MIDDLE: null, RIGHT: THREE.MOUSE.PAN }
+let userZoom = 1
+// 並び全体（と下の操作欄）が画面に収まる倍率
+const baseZoom = () => Math.min(innerWidth / 780, (innerHeight - 60) / (layoutH + 24))
+const distFor = fov => innerHeight / 2 / Math.tan(fov / 2 * Math.PI / 180) / (baseZoom() * userZoom)
+const fovFor = () => {
+  const dir = camera.position.clone().sub(controls.target).normalize()
+  return 0.5 + 27.5 * Math.min(1, Math.acos(Math.min(1, dir.z)) / 0.7)
+}
+const applyFov = () => {
+  const fov = fovFor(), dir = camera.position.clone().sub(controls.target).normalize()
+  camera.fov = fov
+  // 正面では画角が小さくカメラがとても遠いので、描画範囲をシーンの前後だけに絞って奥行きの精度を保つ
+  const dist = distFor(fov)
+  camera.near = Math.max(dist * 0.05, dist - 1500); camera.far = dist + 1500
+  camera.position.copy(controls.target).addScaledVector(dir, distFor(fov))
+  camera.updateProjectionMatrix()
+}
+camera.position.set(0, 0, distFor(0.5))
+renderer.domElement.addEventListener('wheel', e => { e.preventDefault(); userZoom = Math.min(6, Math.max(0.3, userZoom * Math.exp(-e.deltaY * 0.0015))) }, { passive: false })
+const font = s => `${s}px "Segoe UI","Yu Gothic UI","Meiryo UI","Hiragino Sans",sans-serif`
+
+const TS = 5
+const canvasFor = (w, h) => {
+  const c = document.createElement('canvas')
+  c.width = Math.ceil(w * TS); c.height = Math.ceil(h * TS)
+  const x = c.getContext('2d')
+  x.scale(TS, TS)
+  return [c, x]
+}
+// 面は単色。丸みと光沢は 3D の形と照明で出す
+const STYLE = {
+  normal: ['#dedede', '#1d1d1d'],
+  hover: ['#e8e8e8', '#1d1d1d'],
+  pressed: ['#cdcdcd', '#1d1d1d'],
+  disabled: ['#ececec', '#a0a0a0'],
+}
+const rng = seed => () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296)
+// 段ボール表面の凹凸（バンプ）。細かな粒と、うっすら見える中芯の波（縦の筋）
+const grainMap = (w, h, seed) => {
+  const [c, x] = canvasFor(w, h), r = rng(seed)
+  x.fillStyle = '#808080'; x.fillRect(0, 0, w, h)
+  for (let i = 0; i < w; i += 3.2) { x.fillStyle = 'rgba(255,255,255,0.10)'; x.fillRect(i, 0, 1.4, h) }
+  for (let i = 0; i < w * h * 3; i++) {
+    const v = Math.floor(r() * 255)
+    x.fillStyle = `rgba(${v},${v},${v},0.35)`
+    x.fillRect(r() * w, r() * h, 0.2 + r() * 0.4, 0.2 + r() * 0.4)
+  }
+  const t = new THREE.CanvasTexture(c)
+  t.anisotropy = 8
+  return t
+}
+const rr = (x, X, Y, W, H, r) => { x.beginPath(); x.roundRect(X, Y, W, H, r) }
+function drawFace(d) {
+  const x = d.ctx, w = d.w, h = d.h
+  const st = d.disabled ? 'disabled' : d.latched ? 'pressed' : d.state
+  const [fill, text] = STYLE[st]
+  x.clearRect(0, 0, w, h)
+  if (d.kind === 'radio') {
+    const c = w / 2
+    x.beginPath(); x.arc(c, c, c - 0.5, 0, Math.PI * 2); x.fillStyle = st === 'normal' ? '#f4f4f4' : fill; x.fill()
+    x.strokeStyle = '#a9a9a9'; x.lineWidth = 0.8; x.stroke()
+    if (d.checked) { x.beginPath(); x.arc(c, c, c * 0.42, 0, Math.PI * 2); x.fillStyle = '#2a2a2a'; x.fill() }
+  } else if (d.kind === 'check') {
+    rr(x, 0.5, 0.5, w - 1, h - 1, d.corner); x.fillStyle = st === 'normal' ? '#f4f4f4' : fill; x.fill()
+    x.strokeStyle = '#a9a9a9'; x.lineWidth = 0.8; x.stroke()
+    if (d.checked) {
+      x.beginPath(); x.moveTo(3.2, 6.8); x.lineTo(5.6, 9.3); x.lineTo(9.8, 3.6)
+      x.strokeStyle = '#2a2a2a'; x.lineWidth = 1.8; x.lineCap = x.lineJoin = 'round'; x.stroke()
+    }
+  } else if (d.kind === 'fader') {
+    rr(x, 0.5, 0.5, w - 1, h - 1, 3); x.fillStyle = st === 'hover' ? '#e8e8e8' : '#dedede'; x.fill()
+    x.strokeStyle = '#a9a9a9'; x.lineWidth = 0.8; x.stroke()
+    // 溝と目盛り
+    rr(x, 6, h / 2 - 1.3, w - 12, 2.6, 1.3); x.fillStyle = '#5c5c5c'; x.fill()
+    x.fillStyle = '#9a9a9a'
+    for (const t of [0, 0.25, 0.5, 0.75, 1]) x.fillRect(8 + t * (w - 16) - 0.3, 1.8, 0.6, 2.2)
+  } else if (d.mat === 'steel') {
+    // ヘアライン：横に細く長い明暗の筋を重ねる（乱数は固定して、描き直しても筋が動かないように）
+    x.save(); rr(x, 0, 0, w, h, d.corner); x.clip()
+    x.fillStyle = st === 'pressed' ? '#9da1a5' : st === 'hover' ? '#c4c8cc' : '#b6babe'; x.fillRect(0, 0, w, h)
+    let seed = 9
+    const r = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296)
+    for (let i = 0; i < 900; i++) {
+      const y = r() * h, len = w * (0.3 + r()), x0 = r() * w - len / 2
+      x.fillStyle = r() < 0.5 ? `rgba(255,255,255,${0.08 + r() * 0.22})` : `rgba(40,44,48,${0.06 + r() * 0.16})`
+      x.fillRect(x0, y, len, 0.12 + r() * 0.15)
+    }
+    x.restore()
+    x.fillStyle = '#2b2e31'; x.font = font(Math.min(12, h * 0.52)); x.textAlign = 'center'; x.textBaseline = 'middle'
+    x.fillText(d.label, w / 2, h / 2 + 0.5)
+  } else {
+    rr(x, 0.5, 0.5, w - 1, h - 1, d.corner); x.fillStyle = d.mat === 'glass' ? { normal: '#c9dedc', hover: '#d3e6e4', pressed: '#b6cfcc' }[st] : fill; x.fill()
+    if (d.mat === 'danboru') {
+      // 紙の繊維の斑点。乱数を固定して、描き直しても模様が動かないようにする
+      x.save(); x.clip()
+      const r = rng(d.id + 1)
+      for (let i = 0; i < w * h * 1.2; i++) {
+        x.fillStyle = r() < 0.55 ? `rgba(90,80,65,${0.05 + r() * 0.12})` : `rgba(255,255,255,${0.05 + r() * 0.15})`
+        x.fillRect(r() * w, r() * h, 0.2 + r() * 0.5, 0.2 + r() * 0.3)
+      }
+      x.restore()
+    }
+    x.strokeStyle = d.disabled ? '#cfcfcf' : '#a9a9a9'; x.lineWidth = 0.8; x.stroke()
+    x.fillStyle = text; x.font = font(Math.min(12, h * 0.52)); x.textAlign = 'center'; x.textBaseline = 'middle'
+    x.fillText(d.label, w / 2, h / 2 + 0.5)
+  }
+  if (d.focused) {
+    // キーボードで選んでいるときだけ、面の内側に青い輪
+    x.strokeStyle = '#2f6fd6'; x.lineWidth = 1.4
+    if (d.kind === 'radio') { x.beginPath(); x.arc(w / 2, w / 2, w / 2 - 1, 0, Math.PI * 2) }
+    else rr(x, 1.2, 1.2, w - 2.4, h - 2.4, Math.max(0.5, d.corner - 1))
+    x.stroke()
+  }
+  d.tex.needsUpdate = true
+}
+
+const roundedShape = (w, h, r) => {
+  const s = new THREE.Shape(), x = -w / 2, y = -h / 2
+  s.moveTo(x + r, y); s.lineTo(x + w - r, y); s.quadraticCurveTo(x + w, y, x + w, y + r)
+  s.lineTo(x + w, y + h - r); s.quadraticCurveTo(x + w, y + h, x + w - r, y + h)
+  s.lineTo(x + r, y + h); s.quadraticCurveTo(x, y + h, x, y + h - r)
+  s.lineTo(x, y + r); s.quadraticCurveTo(x, y, x + r, y)
+  return s
+}
+const textPlane = (text, size, color, align = 'left') => {
+  const x0 = document.createElement('canvas').getContext('2d')
+  x0.font = font(size)
+  const w = Math.ceil(x0.measureText(text).width) + 2, h = size * 1.5
+  const [c, x] = canvasFor(w, h)
+  x.font = font(size); x.fillStyle = color; x.textBaseline = 'middle'; x.fillText(text, 1, h / 2)
+  const tex = new THREE.CanvasTexture(c)
+  tex.colorSpace = THREE.SRGBColorSpace; tex.anisotropy = 8
+  const m = new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthWrite: false }))
+  m.userData.w = w
+  return m
+}
+
+let hitMeshes = []
+function buildButton(d) {
+  const g = new THREE.Group()
+  g.position.set(d.x, d.y, 0)
+  scene.add(g)
+  d.group = g
+  const round = d.corner = d.kind === 'radio' ? d.w / 2 : d.kind === 'check' ? 1.5 : 3.5
+  // 奥行きは実物の寸法どおり。横から見ると、ただの箱や太鼓だとわかる
+  d.depth0 ??= d.depth
+  const depth = Math.max(4, (d.depth0 || 0) / PX || d.shell || 4)
+  const sideMat = new THREE.MeshPhysicalMaterial({ ...d.side, side: THREE.DoubleSide })
+  const sw = d.kind === 'switch' || d.kind === 'toggle' || d.kind === 'check' || d.kind === 'rubber'
+  const bevel = 1.2
+  const housing = new THREE.Mesh(new THREE.ExtrudeGeometry(roundedShape(d.w - 2 * bevel, d.h - 2 * bevel, Math.max(0.3, round - bevel)), {
+    depth, bevelEnabled: true, bevelThickness: bevel, bevelSize: bevel, bevelSegments: 4, curveSegments: 10,
+  }), sw ? sideMat : [new THREE.MeshBasicMaterial({ visible: false }), sideMat])
+  // 叩く面のボタンは、ボタンの面そのものが箱の蓋（凹むと中の壁が見える）
+  // スイッチの筐体の前面は、キートップの最大の沈み（4.3）より十分奥に置く（同じ深さだと重なってちらつく）
+  housing.position.z = -depth - bevel - (sw ? 5.6 : 0.15)
+  g.add(housing)
+  Object.assign(d, { housing, hDepth: depth, hOff: sw ? 5.6 : 0.15, bevel })
+  const cap = new THREE.Group()
+  g.add(cap)
+  d.capG = cap
+  if (sw) {
+    // スイッチはキートップだけが沈む
+    const capBody = new THREE.Mesh(new THREE.ExtrudeGeometry(roundedShape(d.w - 2 * bevel, d.h - 2 * bevel, Math.max(0.3, round - bevel)), {
+      depth: 0.6, bevelEnabled: true, bevelThickness: bevel, bevelSize: bevel, bevelSegments: 4, curveSegments: 10,
+    }), new THREE.MeshPhysicalMaterial({ color: 0xd9d9d9, roughness: 0.4 }))
+    capBody.position.z = -0.6 - bevel - 0.15
+    cap.add(capBody)
+  }
+  const geo = new THREE.PlaneGeometry(d.w, d.h, Math.ceil(d.w / 2), Math.ceil(d.h / 2))
+  const [c, x] = canvasFor(d.w, d.h)
+  d.ctx = x
+  d.tex = new THREE.CanvasTexture(c)
+  d.tex.colorSpace = THREE.SRGBColorSpace; d.tex.anisotropy = 8
+  const face = new THREE.Mesh(geo, new THREE.MeshPhysicalMaterial(d.mat === 'danboru' ? {
+    // 段ボールはつやなしでザラザラ
+    map: d.tex, emissiveMap: d.tex, emissive: 0xffffff, emissiveIntensity: 0.3, alphaTest: 0.5,
+    roughness: 1, bumpMap: grainMap(d.w, d.h, d.id + 3), bumpScale: 2.5, envMapIntensity: 1.3, side: THREE.DoubleSide,
+  } : d.mat === 'glass' ? {
+    // ガラスは鏡面。照明に使っている部屋（窓や照明の箱）がくっきり映る。回すと映るものが流れていく
+    // 金属度を上げると映り込みが地色に染まるので、誘電体のまま屈折率を高めにしてフレネル反射で映す
+    map: d.tex, emissiveMap: d.tex, emissive: 0xffffff, emissiveIntensity: 0.3, alphaTest: 0.5,
+    roughness: 0, metalness: 0, ior: 2, clearcoat: 1, clearcoatRoughness: 0, envMapIntensity: 3, side: THREE.DoubleSide,
+  } : d.mat === 'steel' ? {
+    // 鉄板はヘアライン仕上げ：横方向に伸びる異方性の反射
+    map: d.tex, emissiveMap: d.tex, emissive: 0xffffff, emissiveIntensity: 0.55, alphaTest: 0.5,
+    metalness: 0.6, roughness: 0.35, anisotropy: 0.9, side: THREE.DoubleSide,
+  } : {
+    map: d.tex, emissiveMap: d.tex, emissive: 0xffffff, emissiveIntensity: 0.4, alphaTest: 0.5,
+    roughness: 0.3, clearcoat: 1, clearcoatRoughness: 0.05, side: THREE.DoubleSide,
+  }))
+  face.userData.d = d
+  cap.add(face)
+  hitMeshes.push(face)
+  d.face = face
+  d.state = 'normal'
+  drawFace(d)
+  if (d.kind === 'fader') {
+    // つまみ：溝より手前に出た小さな樹脂のブロック
+    const kw = 9, kh = 22
+    const knob = new THREE.Mesh(new THREE.ExtrudeGeometry(roundedShape(kw - 1.6, kh - 1.6, 1.5), {
+      depth: 4, bevelEnabled: true, bevelThickness: 0.8, bevelSize: 0.8, bevelSegments: 3, curveSegments: 6,
+    }), new THREE.MeshPhysicalMaterial({ color: 0xf2f2f2, roughness: 0.35, clearcoat: 1, clearcoatRoughness: 0.1 }))
+    const line = new THREE.Mesh(new THREE.PlaneGeometry(1, kh - 6), new THREE.MeshBasicMaterial({ color: 0x555555 }))
+    line.position.z = 5.7
+    knob.add(line)
+    knob.position.z = 0.2
+    knob.userData = { d, knob: true }
+    g.add(knob); hitMeshes.push(knob)
+    d.knobMesh = knob
+    d.margin = 8
+    d.travel = (d.w - 2 * d.margin) * PX
+    if (d.fx === undefined) Object.assign(d, { fx: (d.value - d.min) / (d.max - d.min) * d.travel, fv: 0 })
+  }
+  if (d.kind === 'check' || d.kind === 'radio' || d.kind === 'fader') {
+    const t = textPlane(d.label, 12, '#000')
+    t.position.set(d.w / 2 + 5 + t.userData.w / 2, 0, 0)
+    t.userData.d = d; t.userData.center = true
+    g.add(t); hitMeshes.push(t)
+  }
+  if (d.cap) {
+    const t = textPlane(d.cap, 7.5, '#a3a3a3')
+    t.position.set(-d.w / 2 + t.userData.w / 2, -d.h / 2 - 7, 0)
+    g.add(t)
+  }
+  // 見た目の振動：音と同じモードの形を、ゆっくり大げさに揺らす
+  if (!sw || d.disabled) {
+    const modes = buildModes({ ...d.spec, nStat: 0 }).slice(0, 14)
+    const pos = geo.attributes.position, nv = pos.count
+    const basis = new Float32Array(nv * modes.length)
+    for (let k = 0; k < nv; k++) {
+      const u = pos.getX(k) / d.w + 0.5, v = pos.getY(k) / d.h + 0.5
+      modes.forEach((md, i) => basis[k * modes.length + i] = modeShape(d.spec, md, u, v))
+    }
+    d.vis = { modes, basis, hits: [] }
+  }
+}
+order.forEach(buildButton)
+
+function visualHit(d, u, v, speed) {
+  const V = d.vis
+  if (!V) return
+  const f0 = V.modes[0].f
+  const amps = V.modes.map(md => modeShape(d.spec, md, u, v) / (md.N * md.w))
+  const nm = V.modes.length, nv = V.basis.length / nm
+  let mx = 0
+  for (let k = 0; k < nv; k++) { let s = 0; for (let i = 0; i < nm; i++) s += Math.abs(amps[i] * V.basis[k * nm + i]); mx = Math.max(mx, s) }
+  const scale = (d.disabled ? 0.8 : 4.5) * Math.min(2, speed) / (mx || 1)
+  V.hits.push({
+    t0: performance.now() / 1000,
+    a: amps.map(x => x * scale),
+    w: V.modes.map(md => 2 * Math.PI * 6 * Math.sqrt(md.f / f0)),
+    k: V.modes.map(md => (d.disabled ? 14 : 2.2) + md.sig * 0.012),
+  })
+  if (V.hits.length > 4) V.hits.shift()
+}
+function updateVis(d, now) {
+  const V = d.vis
+  if (!V || !V.hits.length) return
+  V.hits = V.hits.filter(h => now - h.t0 < 3)
+  const nm = V.modes.length, pos = d.face.geometry.attributes.position, nv = pos.count
+  const c = new Float32Array(nm)
+  for (const h of V.hits) {
+    const t = now - h.t0
+    for (let i = 0; i < nm; i++) c[i] -= h.a[i] * Math.exp(-h.k[i] * t) * Math.sin(h.w[i] * t)
+  }
+  for (let k = 0; k < nv; k++) {
+    let z = 0
+    for (let i = 0; i < nm; i++) z += c[i] * V.basis[k * nm + i]
+    pos.setZ(k, z)
+  }
+  pos.needsUpdate = true
+  d.face.geometry.computeVertexNormals()
+  if (!V.hits.length) { for (let k = 0; k < nv; k++) pos.setZ(k, 0); pos.needsUpdate = true; d.face.geometry.computeVertexNormals() }
+}
+
+// ---------- じゃらじゃら ----------
+// 缶の中の粒を剛体の球として 1ms 刻みで解く。缶の座標で x: 左→右、y: 下→上、z: ふた（前面）→奥 [m]。
+// 粒がぶつかると、その位置と速さを音へ送る：ふたに当たればふたのその点を叩き、ほかの壁は構造を伝わってふたのふち寄りを弱く叩く。
+// 粒どうし・粒と壁の衝突では、粒自身も小さく鳴る
+const jar = order.find(d => d.kind === 'rattle')
+if (jar) {
+  const W = jar.w * PX, H = jar.h * PX, D = jar.depth, r = rng(42)
+  const KINDS = [
+    { r: 0.008, m: 0.006, f: 5600, decay: 380, color: 0xd9eef2, rough: 0.05 },   // ビー玉
+    { r: 0.0055, m: 0.0012, f: 8200, decay: 900, color: 0xe2483b, rough: 0.3 },   // プラスチックのビーズ
+    { r: 0.006, m: 0.0015, f: 7600, decay: 900, color: 0x3d7be0, rough: 0.3 },
+    { r: 0.005, m: 0.001, f: 8800, decay: 900, color: 0xf0c330, rough: 0.3 },
+    { r: 0.01, m: 0.0045, f: 4500, decay: 140, color: 0xc7a45a, rough: 0.25, coin: true },   // 硬貨（鳴りが長い）
+  ]
+  const n = 15
+  jar.beads = Array.from({ length: n }, (_, i) => {
+    const k = KINDS[i % KINDS.length]
+    return { ...k, x: k.r + r() * (W - 2 * k.r), y: k.r + r() * H * 0.5, z: k.r + r() * (D - 2 * k.r), vx: 0, vy: 0, vz: 0, tilt: r() * Math.PI }
+  })
+  const mesh = new THREE.InstancedMesh(new THREE.SphereGeometry(1, 18, 12), new THREE.MeshPhysicalMaterial({ roughness: 0.2, clearcoat: 1, metalness: 0 }), n)
+  jar.beads.forEach((b, i) => mesh.setColorAt(i, new THREE.Color(b.color)))
+  jar.beadMesh = mesh
+  jar.box = { z: 0, v: 0 }
+  jar.lid = { a: 0, v: 0, target: 0 }
+  jar.awake = 1
+}
+function jarMeshes() {
+  if (!jar) return
+  jar.group.add(jar.beadMesh)
+  // 缶の奥の壁（前後の蓋は描かない作りなので、開けたときに中が抜けて見えないように）
+  const back = new THREE.Mesh(new THREE.PlaneGeometry(jar.w - 1, jar.h - 1), new THREE.MeshPhysicalMaterial({ ...jar.side }))
+  back.position.z = -jar.depth / PX
+  jar.group.add(back)
+  jar.back = back
+  // ふたは上のふちの蝶番で開く
+  jar.capG.position.y = jar.h / 2
+  jar.face.position.y = -jar.h / 2
+  jar.capG.rotation.x = -jar.lid.a
+  jar.awake = 1
+}
+jarMeshes()
+const dummy = new THREE.Object3D()
+// 缶ごと押された（vz < 0 で奥へ）。中の粒は慣性で取り残され、壁にぶつかる
+const jolt = (d, vz, vy = 0) => { d.box.v += vz; for (const b of d.beads) { b.vy += vy * (0.5 + Math.random()); b.vx += (Math.random() - 0.5) * (Math.abs(vz) + Math.abs(vy)) * 1.2 } d.awake = 1 }
+function stepJar(d, frameDt) {
+  const W = d.w * PX, H = d.h * PX, D = d.depth, B = d.beads
+  const out = []
+  const impact = (b, vn, u, v, onLid) => {
+    if (vn < 0.04 || out.length > 40) return
+    if (onLid) out.push({ t: 'hit', u, v, speed: vn, M: b.m, K: 3e8 })
+    else out.push({ t: 'hit', u, v, speed: vn * 0.35, M: b.m, K: 3e8 })
+    out.push({ t: 'dome', f: b.f * (0.97 + Math.random() * 0.06), decay: b.decay, amp: vn * (b.coin ? 1.6 : 0.9) })
+  }
+  const dt = 0.001, steps = Math.min(40, Math.round(frameDt / dt))
+  for (let s = 0; s < steps; s++) {
+    // 缶はばねで元の位置に戻る（叩かれて少し下がり、戻る）
+    const bx = d.box, ab = -bx.z * (2 * Math.PI * 7) ** 2 - bx.v * 18
+    bx.v += ab * dt; bx.z += bx.v * dt
+    const open = d.lid.a > 0.3
+    for (const b of B) {
+      b.vy -= 9.8 * dt
+      b.vz -= ab * dt   // 缶の加速度の分だけ、缶から見ると逆向きに押される
+      b.x += b.vx * dt; b.y += b.vy * dt; b.z += b.vz * dt
+      const e = b.coin ? 0.45 : 0.72
+      if (b.y < b.r) { b.y = b.r; if (b.vy < 0) { impact(b, -b.vy, b.x / W, 0.04, false); b.vy *= -e; b.vx *= 0.9; b.vz *= 0.9 } }
+      if (b.y > H - b.r) { b.y = H - b.r; if (b.vy > 0) { impact(b, b.vy, b.x / W, 0.96, false); b.vy *= -e } }
+      if (b.x < b.r) { b.x = b.r; if (b.vx < 0) { impact(b, -b.vx, 0.04, b.y / H, false); b.vx *= -e } }
+      if (b.x > W - b.r) { b.x = W - b.r; if (b.vx > 0) { impact(b, b.vx, 0.96, b.y / H, false); b.vx *= -e } }
+      if (b.z > D - b.r) { b.z = D - b.r; if (b.vz > 0) { impact(b, b.vz, b.x / W, b.y / H, false); b.vz *= -e } }
+      if (b.z < b.r) { b.z = b.r; if (b.vz < 0) { if (!open) impact(b, -b.vz, b.x / W, b.y / H, true); b.vz *= -e } }
+      // 底で転がる粒はだんだん止まる
+      if (b.y <= b.r + 1e-4) { b.vx *= 1 - 1.2 * dt; b.vz *= 1 - 1.2 * dt }
+    }
+    for (let i = 0; i < B.length; i++) for (let j = i + 1; j < B.length; j++) {
+      const a = B[i], c = B[j], dx = c.x - a.x, dy = c.y - a.y, dz = c.z - a.z, dist = Math.hypot(dx, dy, dz), min = a.r + c.r
+      if (dist >= min || dist === 0) continue
+      const nx = dx / dist, ny = dy / dist, nz = dz / dist, push = (min - dist) / 2
+      a.x -= nx * push; a.y -= ny * push; a.z -= nz * push; c.x += nx * push; c.y += ny * push; c.z += nz * push
+      const vn = (c.vx - a.vx) * nx + (c.vy - a.vy) * ny + (c.vz - a.vz) * nz
+      if (vn >= 0) continue
+      const J = -(1 + 0.65) * vn / (1 / a.m + 1 / c.m)
+      a.vx -= J / a.m * nx; a.vy -= J / a.m * ny; a.vz -= J / a.m * nz
+      c.vx += J / c.m * nx; c.vy += J / c.m * ny; c.vz += J / c.m * nz
+      if (-vn > 0.05 && out.length < 40) {
+        out.push({ t: 'dome', f: a.f * (0.97 + Math.random() * 0.06), decay: a.decay, amp: -vn * (a.coin ? 1.4 : 0.7) })
+        out.push({ t: 'dome', f: c.f * (0.97 + Math.random() * 0.06), decay: c.decay, amp: -vn * (c.coin ? 1.4 : 0.7) })
+      }
+    }
+  }
+  for (const m of out) send({ id: d.id, ...m })
+  // 全部止まったら計算を休む
+  if (B.every(b => Math.hypot(b.vx, b.vy, b.vz) < 0.01 && b.y < b.r + 0.002) && Math.abs(d.box.v) < 1e-3) d.awake = 0
+  B.forEach((b, i) => {
+    dummy.position.set(b.x / PX - d.w / 2, b.y / PX - d.h / 2, -b.z / PX)
+    dummy.rotation.set(b.coin ? Math.PI / 2 : 0, 0, b.coin ? b.tilt : 0)
+    dummy.scale.set(b.r / PX, b.r / PX * (b.coin ? 1 : 1), b.r / PX * (b.coin ? 0.22 : 1))
+    dummy.updateMatrix()
+    d.beadMesh.setMatrixAt(i, dummy.matrix)
+  })
+  d.beadMesh.instanceMatrix.needsUpdate = true
+  d.group.position.z = d.box.z / PX
+}
+// ふた：ばねで開閉。開ききる・閉まりきる瞬間に音
+function stepLid(d, dt) {
+  const L = d.lid, prev = L.a
+  L.v += (-(L.a - L.target) * 260 - L.v * 14) * dt
+  L.a += L.v * dt
+  if (L.target > 0 && L.a > L.target && prev <= L.target) {
+    send({ id: d.id, t: 'pulse', u: 0.5, v: 0.97, F0: 3, T: 0.0006 })   // 蝶番の止まりに当たる
+    jolt(d, 0, 0.05)
+  }
+  if (L.target === 0 && L.a < 0) {
+    // 閉まった：ふたが缶を打つ。中の粒も跳ねる
+    send({ id: d.id, t: 'hit', u: 0.5, v: 0.12, speed: Math.min(2, -L.v * d.h * PX), M: 0.05, K: 1e8 })
+    jolt(d, L.v * 0.004, 0.25)
+    L.a = 0; L.v = 0
+  }
+  d.capG.rotation.x = -L.a
+}
+
+// ---------- 操作 ----------
+const isSwitch = d => !d.disabled && (d.kind === 'switch' || d.kind === 'toggle' || d.kind === 'check' || d.kind === 'rubber')
+function press(d, u, v, speed = 1) {
+  startAudio()
+  speed *= 0.9 + Math.random() * 0.2
+  d.down = true
+  if (!d.disabled) { d.state = 'pressed'; drawFace(d) }
+  if (isSwitch(d)) {
+    // キートップが沈みきったところでクリックが鳴る
+    d.travel = d.kind === 'toggle' ? (d.latched ? 4.3 : 4) : 3
+    setTimeout(() => ready.then(() => play(d, null, u, v, speed, true)), 22)
+  } else {
+    ready.then(() => play(d, null, u, v, speed, true))
+    // 叩くと缶ごと押され、中の粒が跳ねる
+    if (d.beads) jolt(d, -0.7 * speed * (tool.speed ?? 1), 1.1 * speed * Math.sqrt(tool.speed ?? 1))
+    visualHit(d, u, v, speed)
+    if (d.kind === 'radio' && !d.checked) { d.checked = true; d.el?.setAttribute('aria-checked', 'true'); drawFace(d) }
+  }
+  d.pu = u; d.pv = v
+}
+function release(d) {
+  if (!d.down) return
+  d.down = false
+  if (isSwitch(d)) {
+    if (d.kind === 'toggle') { d.latched = !d.latched; d.el?.setAttribute('aria-pressed', String(d.latched)) }
+    if (d.kind === 'check') {
+      d.checked = !d.checked
+      d.el?.setAttribute('aria-checked', String(d.checked))
+      if (d.opens && jar) { jar.lid.target = d.checked ? 1.95 : 0; jar.awake = 1 }
+    }
+    d.travel = d.kind === 'toggle' && d.latched ? 3 : 0
+    setTimeout(() => ready?.then(() => play(d, null, d.pu, d.pv, 1, false)), 18)
+  }
+  d.state = d.hover ? 'hover' : 'normal'
+  drawFace(d)
+}
+
+const ray = new THREE.Raycaster(), ndc = new THREE.Vector2()
+const pick = e => {
+  ndc.set(e.clientX / innerWidth * 2 - 1, -e.clientY / innerHeight * 2 + 1)
+  ray.setFromCamera(ndc, camera)
+  const h = ray.intersectObjects(hitMeshes, false)[0]
+  if (!h) return null
+  const d = h.object.userData.d
+  if (h.object.userData.knob) return { d, knob: true, point: h.point }
+  if (h.object.userData.center) return { d, u: 0.5 + (Math.random() - 0.5) * 0.1, v: 0.5 + (Math.random() - 0.5) * 0.1 }
+  let { x: u, y: v } = h.uv
+  if (d.kind === 'radio' && Math.hypot(u - 0.5, v - 0.5) > 0.48) return null
+  return { d, u: Math.min(0.98, Math.max(0.02, u)), v: Math.min(0.98, Math.max(0.02, v)) }
+}
+const held = new Map()
+const el = renderer.domElement
+el.addEventListener('pointerdown', e => {
+  const p = pick(e)
+  if (!p) return
+  // ボタンの上で押したときは視点を回さない（OrbitControls より先に受け取る）
+  e.stopImmediatePropagation()
+  try { el.setPointerCapture(e.pointerId) } catch {}
+  held.set(e.pointerId, p.d)
+  if (!p.d.disabled) p.d.el.focus({ preventScroll: true })
+  if (p.knob) {
+    // つまみをつかんだ位置を覚えて、そこを指で押していく
+    startAudio()
+    p.d.dragging = true
+    p.d.grab = p.point.x - p.d.x - knobPx(p.d)
+    p.d.target = p.d.fx
+    return
+  }
+  press(p.d, p.u, p.v, e.pointerType === 'pen' && e.pressure ? 0.3 + e.pressure * 1.6 : 1)
+}, { capture: true })
+const up = e => {
+  const d = held.get(e.pointerId)
+  if (!d) return
+  held.delete(e.pointerId)
+  if (d.dragging) { d.dragging = false; d.target = null } else release(d)
+}
+// ドラッグ中は、ポインターの光線とフェーダーの面との交点を指の位置にする
+const facePlane = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0), hitPt = new THREE.Vector3()
+el.addEventListener('pointermove', e => {
+  const d = held.get(e.pointerId)
+  if (!d?.dragging) return
+  ndc.set(e.clientX / innerWidth * 2 - 1, -e.clientY / innerHeight * 2 + 1)
+  ray.setFromCamera(ndc, camera)
+  if (!ray.ray.intersectPlane(facePlane, hitPt)) return
+  const px = hitPt.x - d.x - d.grab
+  d.target = Math.max(-0.02, Math.min(d.travel + 0.02, (px + d.w / 2 - d.margin) * PX))
+})
+el.addEventListener('pointerup', up)
+el.addEventListener('pointercancel', up)
+let hovered = null
+const hover = e => {
+  const d = pick(e)?.d ?? null
+  if (d === hovered) return
+  if (hovered) { hovered.hover = false; if (!hovered.down) { hovered.state = 'normal'; drawFace(hovered) } }
+  hovered = d
+  if (d) { d.hover = true; if (!d.down) { d.state = 'hover'; drawFace(d) } }
+  el.style.cursor = d ? toolCursor() : 'grab'
+}
+el.addEventListener('pointermove', e => { if (!e.buttons || held.size) hover(e) })
+el.addEventListener('pointerup', hover)
+// 何もないところをダブルクリックすると真正面に戻る
+let homing = 0
+const home = () => { homing = 1 }
+el.addEventListener('dblclick', e => { if (!pick(e)) home() })
+el.style.cursor = 'grab'
+
+// ---------- フォーカス ----------
+// 3D のボタンごとに画面外の本物の <button> を置き、Tab での移動・Space / Enter・読み上げはブラウザに任せる。
+// 並びは見た目どおり（上の段の左から）。Disabled は本物と同じくフォーカスできない
+const a11y = document.createElement('div')
+a11y.style.cssText = 'position:fixed;left:0;top:0;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap'
+document.body.appendChild(a11y)
+for (const d of all) {
+  if (d.kind === 'fader') {
+    const r = document.createElement('input')
+    Object.assign(r, { type: 'range', min: d.min, max: d.max, step: (d.max - d.min) / 100, value: d.value })
+    r.setAttribute('aria-label', d.label)
+    // キーボードで動かしたときも、つまみは見えない指に押されて物理どおりに動く
+    r.addEventListener('input', () => { startAudio(); d.target = (+r.value - d.min) / (d.max - d.min) * d.travel; d.kbd = true })
+    r.addEventListener('focus', () => { d.focused = r.matches(':focus-visible'); drawFace(d) })
+    r.addEventListener('blur', () => { d.focused = false; drawFace(d) })
+    a11y.appendChild(r)
+    d.el = r
+    continue
+  }
+  const b = document.createElement('button')
+  b.textContent = d.label
+  // 同じ「OK」が並ぶので、素材名も読み上げる
+  if (d.cap) b.setAttribute('aria-label', `${d.label} ${d.cap}`)
+  if (d.disabled) b.disabled = true
+  if (d.kind === 'check') { b.setAttribute('role', 'checkbox'); b.setAttribute('aria-checked', 'false') }
+  if (d.kind === 'radio') { b.setAttribute('role', 'radio'); b.setAttribute('aria-checked', 'false') }
+  if (d.kind === 'toggle') b.setAttribute('aria-pressed', 'false')
+  const at = () => [0.5 + (Math.random() - 0.5) * 0.16, 0.5 + (Math.random() - 0.5) * 0.16]
+  b.addEventListener('focus', () => { d.focused = b.matches(':focus-visible'); drawFace(d) })
+  b.addEventListener('blur', () => { d.focused = false; if (d.down && d.keyDown) { d.keyDown = false; release(d) } drawFace(d) })
+  b.addEventListener('keydown', e => {
+    if (e.key === ' ' || e.key === 'Enter') {
+      e.preventDefault()
+      if (!d.focused) { d.focused = true; drawFace(d) }
+      if (e.repeat || d.down) return
+      // Space は押している間だけ下がり、Enter は押してすぐ離す
+      d.keyDown = true
+      press(d, ...at())
+      if (e.key === 'Enter') setTimeout(() => { d.keyDown = false; release(d) }, isSwitch(d) ? 120 : 60)
+    }
+  })
+  b.addEventListener('keyup', e => { if (e.key === ' ' && d.keyDown) { e.preventDefault(); d.keyDown = false; release(d) } })
+  // キーボードで押したときにブラウザが出す click は無視する（音はすでに鳴らしている）
+  b.addEventListener('click', e => e.preventDefault())
+  a11y.appendChild(b)
+  d.el = b
+}
+// Tab 以外のキーやマウスで操作し始めたら、輪を消す
+addEventListener('pointerdown', () => { for (const d of all) if (d.focused) { d.focused = false; drawFace(d) } }, true)
+
+// ---------- 道具と奥行き ----------
+// ポインターの絵は SVG で描く。先端（当たるところ）をホットスポットにする
+const svgCursor = (body, hx, hy) => `url("data:image/svg+xml,${encodeURIComponent(`<svg xmlns='http://www.w3.org/2000/svg' width='32' height='32' viewBox='0 0 32 32'>${body}</svg>`)}") ${hx} ${hy}, pointer`
+const CURSORS = {
+  'スティック': svgCursor(`<line x1='4' y1='4' x2='30' y2='30' stroke='#6e4a24' stroke-width='4.6' stroke-linecap='round'/><line x1='4' y1='4' x2='30' y2='30' stroke='#d9b27a' stroke-width='3' stroke-linecap='round'/><ellipse cx='4.5' cy='4.5' rx='3' ry='2.4' transform='rotate(45 4.5 4.5)' fill='#e8c996' stroke='#6e4a24'/>`, 3, 3),
+  '金づち': svgCursor(`<line x1='12' y1='10' x2='30' y2='30' stroke='#7a4f25' stroke-width='3.6' stroke-linecap='round'/><rect x='-7' y='-3.6' width='17' height='7.2' rx='1.2' transform='translate(9 9) rotate(-45)' fill='#8e969d' stroke='#3c4146'/><rect x='-7' y='-3.6' width='3' height='7.2' transform='translate(9 9) rotate(-45)' fill='#c9cfd4'/>`, 4, 13),
+}
+const toolCursor = () => CURSORS[tool.name] ?? 'default'
+const ui = document.createElement('div')
+ui.style.cssText = 'position:fixed;left:50%;bottom:18px;transform:translateX(-50%);display:flex;gap:18px;align-items:center;font:12px "Segoe UI","Yu Gothic UI","Hiragino Sans",sans-serif;color:#8a8a8a;user-select:none'
+ui.innerHTML = `<div role="radiogroup" aria-label="叩く道具" style="display:flex;gap:2px"></div>`
+document.body.appendChild(ui)
+const toolBox = ui.querySelector('[role=radiogroup]')
+const toolBtns = TOOLS.map((t, i) => {
+  const b = document.createElement('button')
+  b.textContent = t.name
+  b.title = `${t.name}（${i + 1}）`
+  b.setAttribute('role', 'radio')
+  b.style.cssText = 'border:0;background:none;padding:4px 7px;border-radius:4px;font:inherit;color:inherit;cursor:pointer'
+  b.onclick = () => pickTool(t)
+  toolBox.appendChild(b)
+  return b
+})
+function pickTool(t) {
+  tool = t
+  toolBtns.forEach((b, i) => {
+    const on = TOOLS[i] === t
+    b.setAttribute('aria-checked', String(on))
+    b.style.background = on ? '#e2e2e2' : 'none'
+    b.style.color = on ? '#333' : '#8a8a8a'
+  })
+  if (hovered) el.style.cursor = toolCursor()
+}
+pickTool(TOOLS[0])
+
+// 奥行き：見た目の筐体を伸び縮みさせ、音は箱の空洞の体積から作り直す
+let depthScale = 1, rebuildTimer
+// 寸法が変わったら、少し待ってから音を作り直す（動かしている間は毎回やらない）
+const rebuildSound = () => {
+  clearTimeout(rebuildTimer)
+  rebuildTimer = setTimeout(async () => {
+    if (await calibrate()) node?.port.postMessage({ t: 'init', specs: order.map(d => d.spec), gains })
+  }, 250)
+}
+function applyDepth() {
+  for (const d of order) {
+    d.housing.scale.z = depthScale
+    d.housing.position.z = -d.hOff - depthScale * (d.hDepth + d.bevel)
+    if (d.depth0) d.spec.depth = d.depth = d.depth0 * depthScale
+  }
+  if (jar) { jar.back.position.z = -jar.depth / PX; jar.awake = 1 }
+}
+function setDepth(f) { depthScale = f; applyDepth(); rebuildSound() }
+// ---------- フェーダーの物理 ----------
+// つまみ（＋指先）を質点にして、指とは柔らかいばねでつなぎ、溝との間に一定の動摩擦を置く。
+// 滑っている間は溝の板がこすれて鳴り、勢いよく端に当たるとコツンと鳴る
+const FM = 0.03, FK = 300, FC = 3, FF = 0.4
+const knobPx = d => -d.w / 2 + d.margin + d.fx / d.travel * (d.w - 2 * d.margin)
+const faders = order.filter(d => d.kind === 'fader')
+const knobU = d => 0.06 + 0.88 * d.fx / d.travel
+function applyFader(d) {
+  const t = Math.max(0, Math.min(1, d.fx / d.travel)), val = d.min + t * (d.max - d.min)
+  if (Math.abs(val - (d.applied ?? d.value)) < (d.max - d.min) * 0.004) return
+  d.applied = val
+  if (!d.kbd) d.el.value = val
+  if (d.param === 'depth') setDepth(val)
+  // 耳の感じ方に合わせて 2 乗で効かせる。急に変えてもプツッと鳴らないよう少しなめらかに
+  if (d.param === 'volume') { volume = val * val; master?.gain.setTargetAtTime(volume, ctx.currentTime, 0.02) }
+}
+function stepFaders(frameDt) {
+  const dt = 0.001, steps = Math.min(40, Math.round(frameDt / dt))
+  for (const d of faders) {
+    let slip = 0
+    for (let s = 0; s < steps; s++) {
+      const F = d.target == null ? 0 : FK * (d.target - d.fx) - FC * d.fv
+      // 摩擦は動きを止める向きにだけ働き、止まっているときは押す力が勝つまで動かさない
+      if (d.fv === 0 && Math.abs(F) <= FF) continue
+      // 端に接したまま壁の向こうへ押されている間は、壁が受け止めるので動かない
+      if ((d.fx <= 0 && F < 0) || (d.fx >= d.travel && F > 0)) { d.fv = 0; continue }
+      const dir = d.fv !== 0 ? Math.sign(d.fv) : Math.sign(F)
+      const v1 = d.fv + (F - dir * FF) / FM * dt
+      d.fv = v1 * d.fv < 0 ? 0 : v1
+      d.fx += d.fv * dt
+      // 端に当たったら止める。壁に押し付けている間は音を出さない
+      if (d.fx < 0 || d.fx > d.travel) {
+        if (Math.abs(d.fv) > 0.03) send({ id: d.id, t: 'hit', u: d.fx < 0 ? 0.03 : 0.97, v: 0.5, speed: Math.abs(d.fv), M: FM, K: 3e7 })
+        d.fx = Math.max(0, Math.min(d.travel, d.fx)); d.fv = 0
+      }
+      slip += Math.abs(d.fv)
+    }
+    // 滑っている間は、溝の板を細かな凹凸でこすり続ける（速いほど頻繁に、強く）
+    const v = steps ? slip / steps : 0
+    const J = v > 0.002 ? 4e-5 * Math.min(1.5, v / 0.05) : 0
+    if (J || d.scraping) send({ id: d.id, t: 'scrape', u: knobU(d), v: 0.5, J, rate: Math.min(9000, v / 0.0003) })
+    d.scraping = J > 0
+    // キーボードで動かしたときの見えない指は、着いたら離す
+    if (d.kbd && d.target != null && Math.abs(d.target - d.fx) < 0.0008 && Math.abs(d.fv) < 0.002) { d.target = null; d.kbd = false }
+    d.knobMesh.position.x = knobPx(d)
+    applyFader(d)
+  }
+}
+
+// ---------- MIDI とキーボード ----------
+const noteOn = (i, vel) => {
+  const d = order[i % order.length]
+  const r = 0.12
+  press(d, 0.5 + (Math.random() - 0.5) * r * 2, 0.5 + (Math.random() - 0.5) * r * 2, 0.15 + (vel / 127) ** 1.5 * 2.4)
+  if (!isSwitch(d)) setTimeout(() => release(d), 90)
+}
+const noteOff = i => { const d = order[i % order.length]; if (isSwitch(d)) release(d) }
+const noteIndex = n => n >= 36 ? n - 36 : n
+navigator.requestMIDIAccess?.().then(midi => {
+  const bind = () => midi.inputs.forEach(inp => inp.onmidimessage = ({ data: [s, n, v] }) => {
+    if ((s & 0xf0) === 0x90 && v > 0) noteOn(noteIndex(n), v)
+    else if ((s & 0xf0) === 0x80 || (s & 0xf0) === 0x90) noteOff(noteIndex(n))
+  })
+  bind()
+  midi.onstatechange = bind
+}).catch(() => {})
+const KEYS = 'asdfghjk'
+addEventListener('keydown', e => {
+  if (e.repeat) return
+  const i = KEYS.indexOf(e.key)
+  if (i >= 0) noteOn(i, 90)
+  if (e.key === 'Escape') home()
+  if (e.key >= '1' && e.key <= String(TOOLS.length) && !e.metaKey && !e.ctrlKey) pickTool(TOOLS[+e.key - 1])
+})
+
+// ---------- 描画 ----------
+addEventListener('resize', () => {
+  renderer.setSize(innerWidth, innerHeight)
+  camera.aspect = innerWidth / innerHeight
+  camera.updateProjectionMatrix()
+})
+camera.aspect = innerWidth / innerHeight
+camera.updateProjectionMatrix()
+let lastT
+renderer.setAnimationLoop(() => {
+  const now = performance.now() / 1000
+  controls.update()
+  if (homing) {
+    // 向きだけを真正面へ戻す（距離は画角から決まる）
+    const dir = camera.position.clone().sub(controls.target).normalize().lerp(new THREE.Vector3(0, 0, 1), 0.15).normalize()
+    controls.target.lerp(new THREE.Vector3(), 0.15)
+    userZoom += (1 - userZoom) * 0.15
+    camera.position.copy(controls.target).add(dir)
+    if (dir.z > 0.99999 && controls.target.length() < 0.05) { camera.position.set(0, 0, 1); controls.target.set(0, 0, 0); userZoom = 1; homing = 0 }
+  }
+  applyFov()
+  const fdt = Math.min(0.05, now - (lastT ?? now))
+  lastT = now
+  if (jar) { stepLid(jar, fdt); if (jar.awake) stepJar(jar, fdt) }
+  stepFaders(fdt)
+  for (const d of order) {
+    updateVis(d, now)
+    const z = -(d.travel ?? 0)
+    d.capG.position.z += (z - d.capG.position.z) * 0.5
+  }
+  renderer.render(scene, camera)
+})
+</script>
+</body>
+</html>
