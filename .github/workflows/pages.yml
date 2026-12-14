@@ -1,10 +1,10 @@
-# self-off-switch の Web 画面を GitHub Pages に公開する
+# Web の実験を GitHub Pages に公開する（トップが self-off-switch、/physical-buttons/ が物理音源ボタン）
 name: Pages
 
 on:
   push:
     branches: [main]
-    paths: [self-off-switch/web/**, .github/workflows/pages.yml]
+    paths: [self-off-switch/web/**, physical-buttons/**, .github/workflows/pages.yml]
   workflow_dispatch:
 
 permissions:
@@ -26,8 +26,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: actions/configure-pages@v6
+      # Pages は 1 つのフォルダしか公開できないので、トップの URL を変えずに 1 か所へまとめる
+      - run: |
+          mkdir -p _site
+          cp -r self-off-switch/web/. _site/
+          cp -r physical-buttons _site/physical-buttons
       - uses: actions/upload-pages-artifact@v5
         with:
-          path: self-off-switch/web
+          path: _site
       - id: deployment
         uses: actions/deploy-pages@v5
